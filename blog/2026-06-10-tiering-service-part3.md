@@ -22,7 +22,7 @@ description: "Run lake tiering in production: identify failure modes, avoid depl
 ## Failure Modes: What Self-Heals And What Doesn't
 The tiering service has a small number of well-defined failure modes, and the design absorbs most of them gracefully. The point of this section isn't to enumerate every edge case. It's to give you a mental model for what self-heals and what doesn't, so when something goes wrong you know whether to wait, restart, or escalate.
 
-![](assets/tiering_service_dd_part3/fig1.png)
+![Transient failures heal within about two minutes; structural ones crash-loop the job until fixed](assets/tiering_service_dd_part3/fig1.png)
 
 ### The Tiering Job Dies Mid-Round
 This is the most common failure and the easiest to reason about. Job A is halfway through tiering `orders`: readers have written some Parquet files, but the writer hasn't completed the lake commit yet. The Flink TaskManager crashes, or the JobManager loses leadership.
@@ -39,7 +39,7 @@ Three invariants hold throughout this recovery:
 
 These invariants assume the dead job stopped before its lake commit. A job that is fenced but still alive (a JobManager GC pause, or a JobManager-to-coordinator partition that doesn't affect the committer) can still complete its lake commit after the table was reassigned, because that write carries no fencing token derived from the 2-minute lease. In that narrow case, exactly-once depends on the lake committer's own idempotency.
 
-![](assets/tiering_service_dd_part3/fig2.png)
+![Heartbeats stop, the coordinator fences and re-queues, and the next job redoes the round](assets/tiering_service_dd_part3/fig2.png)
 
 **Call to action:** If it's Kubernetes or any restart-on-failure scheduler there is no required action. The job comes back, registers, and pulls from the queue normally. The 2-minute fencing window is your only real cost.
 
@@ -48,6 +48,8 @@ A single TaskManager dies while the JobManager keeps running. This isn't a local
 
 After the restart, the enumerator re-registers with the coordinator and asks for fresh work; it does not resume the table it was tiering. That table stays in `Tiering` on the coordinator until the same ~2-minute liveness timeout from the job-death case fences it (`Failed` to `Pending`, epoch bumped) and re-queues it. So a reader failure collapses into the same recovery path as a dead job: full restart, then the interrupted table waits out the ~2-minute fence before it is picked up again. What the surviving JobManager buys you is a faster restart of the job process, not faster recovery of that one table. No progress is lost and nothing double-commits, because the durable record of completed rounds lives in Fluss metadata (committed lake offsets).
 
+![The job restarts quickly, but the table waits out the liveness timeout](assets/tiering_service_dd_part3/fig3.png)
+
 **Call to action:** nothing; it self-heals. Watch the job's restart count and the Fluss-side `tierLag` and queue depth: a healthy recovery is a brief restart followed by `tierLag` settling back down.
 
 ### The Fluss Coordinator Restarts
@@ -55,7 +57,7 @@ The coordinator holds the queue and the per-table assignment state in memory. Wh
 
 Right after restart, any job that was mid-round holds a non-zero epoch, so its next heartbeat is fenced with `FencedTieringEpochException` (returned as a per-table error in the heartbeat response, which the enumerator treats as "throw away in-flight state and ask for fresh work"). One caveat worth knowing: this epoch lives only in the coordinator's memory and restarts from 0, so it is not monotonic across restarts. Fencing here relies on the stale job being detected and reassigned before the per-table epoch happens to climb back to the same value: in practice fine, but it's a lease-style guarantee, not an absolute one.
 
-![](assets/tiering_service_dd_part3/fig3.png)
+![State is rebuilt from scratch; a job holding an old epoch is fenced and asks for fresh work](assets/tiering_service_dd_part3/fig4.png)
 
 Practically, any tiering job that was mid-round when the coordinator restarted loses its assignment, and the next freshness firing re-enqueues the affected tables. That can mean a freshness lag of up to the per-table target on the worst-affected table, but no data loss: the writes that were in flight just hadn't been committed to the lake yet, and they'll be re-tiered on the next round.
 
@@ -69,7 +71,7 @@ From the coordinator's perspective, Job B's heartbeats stop arriving. After roug
 
 This is the silent failure mode worth watching for. If you scaled out specifically to unblock a small table from a large one, and one of your jobs goes dark, the small table's freshness gets worse without anything obviously broken on the Fluss side. The challenge is that Fluss itself doesn't track tiering-job identity (as we saw when scaling out), so the coordinator cannot tell you **"I expected 2 jobs and only see 1"**. The monitoring signal has to come from your Flink-side dashboards (per-JobManager liveness, checkpoint health) combined with the Fluss-side queue and lag metrics from the operations section. If your Flink dashboard shows two healthy JobManagers but `pendingTablesCount` is climbing and `tierLag` on small tables is degrading, you have evidence that one of the jobs has effectively gone dark even if its process is alive.
 
-![](assets/tiering_service_dd_part3/fig4.png)
+![Job A takes every table and small tables fall behind; only Flink can see Job B is gone](assets/tiering_service_dd_part3/fig5.png)
 
 ### The Pattern: What Self-Heals And What Doesn't
 Anything that's transient and respects the 2-minute liveness window self-heals: job crashes, network blips, reader restarts, coordinator failover. Anything structural (a bad catalog credential, a missing Iceberg table, a misconfigured lake bucket) will crash-loop your tiering job and not affect Fluss's hot tier at all. The hot tier keeps accepting writes regardless of lake health. **Your cluster doesn't break when tiering breaks; it just stops aging out.** That's the design's most important safety property, and also the reason monitoring the tiering side separately from the Fluss side matters.
@@ -81,6 +83,8 @@ This section is the failure-modes section's sibling. Not **"what breaks when the
 The most common one. You pick bucket count based on ingest throughput: **"we have 200K writes/sec, give it 32 buckets"**. That sizes hot-path throughput just fine. What you didn't size for is the tiering round, which is per-bucket parallelism on a single Flink job. With 32 buckets, your tiering job needs 32 reader slots to run in parallel, otherwise the round serializes. And with 32 readers, the Flink-side write to the lake fans out to 32 concurrent writers, which means 32 concurrent S3 PUTs per round.
 
 And bucket count isn't something you can walk back: in current Fluss there's no online ALTER path to change a table's bucket count at all. It's part of the table's distribution, fixed at create time, not an alterable `table.*` property, so for both log and PK tables you're committing to the count you pick at creation. PK tables make this constraint conceptually sharper still: the hash function that assigns rows to buckets depends on the count, so even if a future release exposed a reshard, changing the count would invalidate every existing key's placement. 
+
+![Peak-sized bucket counts multiply readers and files, and can't be changed later](assets/tiering_service_dd_part3/fig6.png)
 
 **The practical takeaway:** pick a bucket count at table creation time that reflects your steady-state volume, not your peak burst. Eight buckets handle a lot of throughput when the tiering round is healthy, and you'll thank yourself later when the round time stays predictable. For most tables, fewer buckets is better, until you have measured evidence that ingest is bucket-bound.
 
@@ -101,6 +105,8 @@ For small, slow-changing reference tables, the correct play is usually to keep t
 
 ### Mistake 5: Ignoring The Cross-Table Effects Of Compaction
 The Fluss-specific hook is simple: because tiering parallelism is per-bucket, each round writes at least one Parquet file per bucket. So a 16-bucket table tiering at 1-minute freshness produces on the order of 16 small files a minute, roughly 960 an hour and 23,040 a day, per table. That count compounds fast.
+
+![One 16-bucket table at 1-minute freshness writes over 23,000 files a day](assets/tiering_service_dd_part3/fig7.png)
 
 Everything past that point is standard lakehouse behavior, not a Fluss bug: small files degrade reads and bloat catalog metadata, and both Iceberg and Paimon lean on compaction to claw it back, which isn't free and isn't always automatic. The takeaway for a tiering deployment is just to size and schedule compaction deliberately rather than discover it reactively.
 
@@ -150,6 +156,8 @@ It's tempting to assume a broken lake tier shows up as hot-tier (local) disk fil
 
 What actually grows when lake tiering stalls is the remote log tier. With `table.datalake.enabled`, Fluss won't delete a TTL-expired remote segment until it has been tiered to the lake: cleanup only frees segments whose log end offset is at or below the lake-synced offset. So a stuck lake tier overrides `table.log.ttl`, expired segments pile up in remote storage, and your object-store footprint for that table's log climbs even though local disk looks fine.
 
+![Expired remote segments stay until the lake catches up](assets/tiering_service_dd_part3/fig8.png)
+
 So the signal to watch is remote-tier storage size, not local disk. Remote log storage that keeps growing and never drops after `table.log.ttl` should have expired it, combined with a climbing `tierLag`, is the most direct "the lake side is failing" sign you have. For a table with no lake tiering enabled, `table.log.ttl` alone bounds remote growth and there's nothing lake-specific to watch here.
 
 
@@ -164,6 +172,8 @@ The operator's dashboard is five tiles, each answering one question. If all five
 | 5. Flink JobManager liveness | Are all deployed jobs still up? | Asymmetric failure pattern |
 
 **The rule that ties it together:** four of these tiles come from Fluss and the lake catalog. Tiles 1 and 2 are Fluss coordinator metrics, tile 3 is the Fluss remote-log tier's storage footprint, and tile 4 comes from the lake catalog. Only tile 5 has to come from your Flink-side dashboard: because Fluss has no notion of tiering-job identity, no Fluss metric can answer "are all my deployed jobs still up?" That's why tile 5 lives outside Fluss, and why monitoring tiering means wiring both sides into one view.
+
+![Two numbers from the coordinator, one from the remote tier, one from the catalog, one from Flink](assets/tiering_service_dd_part3/fig9.png)
 
 ### The Pattern: The Five-Number Daily Check
 A complete daily-operations view of the tiering service is five numbers:

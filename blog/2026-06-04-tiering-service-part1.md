@@ -35,12 +35,14 @@ That's the job of the data Lakehouse. Parquet files on S3, organized as open tab
 **So you have two storage layers:** the hot one (Fluss) and the cold one (the Lakehouse), **exposed as one single table abstraction with different freshness layers**, and you need something that moves data from one to the other on a regular schedule, in a way that's correct, atomic, and survives failures.
 That something is the tiering service.
 
-![](assets/tiering_service_dd_part1/fig1.png)
+![One table over two layers: hot Fluss and the cold lakehouse, with the tiering service between them](assets/tiering_service_dd_part1/fig1.png)
 
 The tiering service does three things at once.
 1. **It keeps the Lakehouse fresh:** within some configurable target like **"never more than two minutes behind"**. 
 2. **It lets Fluss reclaim space:** once data is safely in the Lakehouse, Fluss can delete its own copy. 
 3. **And it does both atomically:** the Lakehouse either sees a complete update or no update at all, never a half-written mess.
+
+![Keep the lake fresh, reclaim hot storage, and do both atomically](assets/tiering_service_dd_part1/fig2.png)
 
 The tiering service is just a stateless Flink **(Spark support is also WIP)** streaming job that runs continuously. It reads from Fluss, writes Parquet files to S3, and tells the Fluss coordinator **"I committed this offset range, you can release it now."** 
 
@@ -50,7 +52,7 @@ Everything else in this article is about the details, but if you remember **"it'
 Three processes are involved in tiering. They live in different places, they have different responsibilities, and they almost never overlap. 
 Knowing which is which is half the battle of debugging anything.
 
-![](assets/tiering_service_dd_part1/fig2.png)
+![The coordinator decides, the Flink tiering job moves, and the heartbeat is their only channel](assets/tiering_service_dd_part1/fig3.png)
 
 ### The Coordinator
 The Fluss coordinator is the brain of the cluster that handles `metadata`, `leader election`, and `cluster state`. Tiering is one of its many responsibilities.
@@ -80,7 +82,7 @@ They need a way to talk. They have exactly one channel: **a single RPC called th
 Every piece of communication between them happens inside this one call.
 
 That makes the heartbeat a four-purpose message:
-![](assets/tiering_service_dd_part1/fig3.png)
+![One heartbeat RPC with four jobs; the reply is a table and its epoch, or nothing](assets/tiering_service_dd_part1/fig4.png)
 
 The Flink job's heartbeat carries: 
 1. **What it's currently working on:** the list of tables it's tiering right now
@@ -102,11 +104,13 @@ This is how the system stays consistent even when things go sideways and we'll c
 Every table that's enabled for lake tiering goes through the same lifecycle. 
 The coordinator tracks each table's current state. For our purposes, four states are enough to keep in your head:
 
-![](assets/tiering_service_dd_part1/fig4.png)
+![The happy path cycles through four states; a failed round goes back to READY](assets/tiering_service_dd_part1/fig5.png)
 
 > **Note:** The actual source code uses seven state names: `NEW`, `INITIALIZED`, `SCHEDULED`, `PENDING`, `TIERING`, `TIERED`, `FAILED`. Here we collapse them into four pedagogical states to keep the mental model small.
 
 **NEW** is only used for the very first time a lake-enabled table is created, and `INITIALIZED` is only used for tables the coordinator rediscovers after a restart. Both transition into `SCHEDULED` immediately, so we ignore them here. `FAILED` is the unhappy-path state we'll come back to in **[Part 3](/blog/fluss-tiering-service-deep-dive-part3)**.
+
+![How the seven source-code states map to the four used in this post](assets/tiering_service_dd_part1/fig6.png)
 
 **WAITING.** The table has been tiered recently and the freshness timer is counting down. Nothing to do.
 
@@ -143,6 +147,8 @@ The job is idle, there is no work in progress, so its heartbeat says **"give me 
 The job's enumerator (the part of a Flink source that decides what each parallel reader will do) asks the Fluss tablet servers: **"what's the latest offset for each bucket of `orders` right now?"** Let's say the answers come back as `[bucket-0: 1,000; bucket-1: 1,200; bucket-2: 950; bucket-3: 1,100]`. The enumerator also looks up where the last tiering round left off; the **"last committed lake offset"**, let's say `[bucket-0: 990; bucket-1: 1,190; bucket-2: 945; bucket-3: 1,090]`. 
 The difference is the work for this round.
 
+![Each round tiers the gap between the last committed lake offset and the latest offset, fixed at planning time](assets/tiering_service_dd_part1/fig7.png)
+
 #### T+0s splits are created. 
 
 The enumerator builds four splits, one per bucket. Each split says **"read from offset X to offset Y of bucket B"**. It shuffles them randomly (so no reader always gets the heaviest bucket) and assigns one split to each of the four Flink readers running in parallel.
@@ -151,7 +157,7 @@ The enumerator builds four splits, one per bucket. Each split says **"read from 
 
 Each reader streams its assigned offset range from a Fluss tablet server and writes the records as Parquet files into a staging area in the lake. The buckets process independently and at different speeds. When a reader finishes its split, it emits a small message saying **"bucket B is done, here are the files I wrote, the last offset I read was Y"**.
 
-![](assets/tiering_service_dd_part1/fig5.png)
+![One split per bucket, shuffled across readers; the commit operator waits for all four results](assets/tiering_service_dd_part1/fig8.png)
 
 #### T+60s the commit operator collects all four results.
 
@@ -168,9 +174,13 @@ Now that the lake snapshot is durable, the commit operator (`TieringCommitOperat
 Immediately after the commit, the commit operator sends a `FinishedTieringEvent` back to the source enumerator. As we said earlier, the enumerator doesn't wait for the next 30-second poll tick. It fires an out-of-band heartbeat right away, carrying `orders` in the `finished_tables` list.
 The coordinator validates the epoch (still 7, all good), records the completion time, transitions `orders` to `DONE`, and immediately schedules the next round.
 
+![After the lake snapshot, the commit operator records offsets in Fluss and tells the enumerator, which reports DONE at once](assets/tiering_service_dd_part1/fig9.png)
+
 #### Scheduling the next round. 
 
 The freshness timer is computed from when the round **completed**, not from when it started. The coordinator does `delay = freshness − (now − lastTieredTime)`, and `lastTieredTime` is set to the moment the completion heartbeat is processed. So with a five-minute freshness, the next round fires roughly five minutes after the commit, i.e. at about T+360s. This is the (intentional) reason the lake always lags by at least one full freshness interval plus one round duration.
+
+![The next round starts one freshness interval after the commit, not after the start](assets/tiering_service_dd_part1/fig10.png)
 
 That's it. Round complete. The lake now contains `orders` data up to the offsets that were current at T+0s. In another ~five minutes, the whole process repeats.
 
