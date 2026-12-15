@@ -33,13 +33,15 @@ Let's slow down and look at the parallelism story end-to-end, because this is wh
 The mental model is straightforward: **buckets** are how the data is physically partitioned, **splits** are the chunks of work the tiering job hands out, and **readers** are the workers that consume splits.
 The number of buckets is fixed at table creation time. The number of readers is your Flink job parallelism. The number of splits per round equals the number of buckets.
 
-![Buckets map one-to-one to splits, which are handed out to reader tasks](assets/tiering_service_dd_part2/fig1.png)
+![Each bucket becomes one split per round, and the splits are shuffled across the job's readers](assets/tiering_service_dd_part2/fig1.png)
 
 What happens when the number of readers doesn't match the number of buckets? Two cases:
 
 **More readers than buckets**. A table with 4 buckets and 16 readers means only 4 readers can work on *that* table. Bucket count caps how many readers a single table's round can use. The other 12 don't necessarily sit idle, though: if other tables are waiting in the queue, the enumerator hands those spare readers the next table's splits, and they start reading ahead (we'll see exactly how in the multi-table section). They only truly idle when there's no other work queued.
 
 **Fewer readers than buckets**. A table with 16 buckets and 4 readers means each reader will process 4 splits sequentially. Reader 0 takes one split, finishes it, asks for the next, takes another, and so on. The whole round takes roughly 4× longer than it would with 16 readers. This is the common production case, and it's fine, just slower.
+
+![Spare readers read ahead on the next table; too few readers run their splits in turn](assets/tiering_service_dd_part2/fig2.png)
 
 One more thing: the splits are shuffled (randomized) before being assigned. This is a small but important detail. Without it, reader 0 would always get bucket 0, reader 1 would always get bucket 1, and so on. If bucket 0 is consistently the heaviest (because of a bad key distribution), reader 0 would consistently be the bottleneck. Shuffling spreads the bad luck around: over many rounds, every reader gets stuck with the heavy bucket about equally often.
 
@@ -49,6 +51,8 @@ If 3 readers finish quickly and the 4th is still processing a much larger bucket
 The lake commit itself is always atomic. Readers can't see a half-written snapshot, and most of the time every bucket of a round lands in the same commit.
 
 **The end result:** the slowest bucket determines how long a round takes. Skewed bucket keys can hurt you here. (There's one exception: when freshness fires and the round force-finishes, whatever each bucket has tiered so far gets committed, and the unread remainder rolls to the next round. We'll cover this in the freshness section.)
+
+![Readers that finish early move on, but the table commits only when its last bucket is done](assets/tiering_service_dd_part2/fig3.png)
 
 
 ## Two Kinds of Tables: Log vs. Primary-Key Tables
@@ -67,7 +71,7 @@ Internally, Fluss stores PK tables in two parts: **a changelog** (a log of all t
 The changelog records every event using four operation codes you'll see throughout the Flink and Fluss world: `+I` for an insert, `-U` and `+U` together for an update (the old row going out, the new row coming in), and `-D` for a delete. 
 Apply all of those to an empty state in order and you get the current row for every key; that's the KV state. Here's a small example to make this concrete:
 
-![Applying a changelog of +I, -U/+U and -D events to derive the current KV state](assets/tiering_service_dd_part2/fig2.png)
+![Applying inserts, updates and deletes in order leaves the current value for each key](assets/tiering_service_dd_part2/fig4.png)
 
 
 Now think about what **"tier this to the lake"** means for a PK table.
@@ -76,7 +80,7 @@ So the very first round of a PK table has to copy the entire KV state to the lak
 That can be huge: think 200 GB if you have a big customer-profile table.
 After that first round, subsequent rounds only need the changelog records since the last snapshot offset, because the lake's merge engine knows how to apply upserts and deletes to existing rows.
 
-![A PK table's first round copies the full KV state; later rounds tier only the changelog since the last snapshot offset](assets/tiering_service_dd_part2/fig3.png)
+![The first round copies the full KV state; later rounds tier only the changelog since the last snapshot offset](assets/tiering_service_dd_part2/fig5.png)
 
 The numbers here are illustrative. A 200 GB PK table might take 10+ minutes to read on its first round (because all 200 GB must be copied). 
 The second round, where only the upserts and deletes from the last few minutes need to be applied, might take 30 seconds. 
@@ -127,6 +131,8 @@ The less-obvious meaning. The same value also caps how much wall-clock time a si
 This is an important nuance and worth slowing down on: **force-finish is not a failure**. It's a partial commit. On the coordinator side, the table transitions `Tiering` → `Tiered` (with a `force_finished` flag) → `Pending`. It is not marked `Failed`. It does take a fresh tiering epoch on the way back into the queue: the `Tiered` → `Pending` transition bumps the epoch exactly as any normal re-enqueue does, but that's ordinary re-attempt bookkeeping, not a failure recorded against the table.
 The lake snapshot that lands contains every bucket that tiered any data this round, each up to wherever it reached, and that snapshot is still atomic. Readers never see a partial commit. Buckets that never started just roll forward to the next round.
 
+![Started buckets commit what they have read, unstarted ones are skipped, and the next round starts at once](assets/tiering_service_dd_part2/fig6.png)
+
 
 **One exception to highlight:** for the first round of a PK table, assuming a KV snapshot already exists (the normal case), that round reads the snapshot, and force-finish is suppressed for snapshot splits. (If no KV snapshot has been taken yet, the first round instead reads the changelog from the earliest offset as ordinary log splits, and force-finish applies as usual.)
 The reason force-finish is suppressed is that a snapshot split has to be read in full to yield the log offset that the snapshot ends at, and that offset is what anchors the next incremental round.
@@ -138,7 +144,7 @@ The lake commit lands whenever that happens, no matter how much longer it takes.
 Freshness is a target scheduling cadence, not a guarantee of how stale the lake is.
 The actual lake lag is the time between when a record is written to Fluss and when it appears in the lake, and it oscillates in a sawtooth. The floor is one `round_duration`: a record written just before a round's cutoff lands in the lake about one round-length later. The peak is roughly `freshness + 2 × round_duration`: a record written just *after* a round's cutoff has to wait a full freshness interval for the next round to start, then that round's duration to commit. So a table with 5-minute freshness and 90-second tiering rounds gives you a lake that's between ~90 seconds and ~8 minutes behind.
 
-![Lake-lag sawtooth: lag drops to one round duration after each commit, then climbs until the next round commits](assets/tiering_service_dd_part2/fig4.png)
+![Lag drops to one round's duration after each commit, then climbs until the next round commits](assets/tiering_service_dd_part2/fig7.png)
 
 So the rule of thumb to take away is: floor lag ≈ `round_duration`, and peak lag ≈ `freshness + ~2 × round_duration`, meaningfully more than the configured freshness once rounds get long.
 If your stakeholders say "the lake must never be more than 10 minutes behind", work backwards from the peak: with 90-second rounds, a freshness around 7 minutes keeps peak lag near 10 minutes (7 min + ~3 min). Leave yourself margin.
@@ -161,6 +167,8 @@ For PK snapshot splits, force-finish is ignored and those splits run to completi
 **The 2-minute coordinator window** is hardcoded and applies to every table, but it measures heartbeat liveness, not round duration. 
 A healthy Flink job that heartbeats every 30 seconds can spend hours on a single round without ever triggering it. 
 The 2-minute window is the coordinator's safety net for a job that has actually stopped responding, which is the only failure mode that needs it.
+
+![Freshness bounds how long a round runs; the 2-minute window checks the job is alive](assets/tiering_service_dd_part2/fig8.png)
 
 ## Multiple Tables: How The Queue Actually Works
 Up until now we've talked about one table. Real deployments have many. So what happens when you have, say, three tables (two log tables and one PK table) all sharing a single tiering Flink job?
@@ -230,14 +238,14 @@ What parallelism *can't* fix is the commit path. The commit operator runs at par
 
 **A reasonable rule of thumb:** set Flink parallelism at least as high as the largest bucket count of any single table (so your biggest table can use all its buckets in one round), and add more only if you routinely have several tables queued and want their reads to overlap. Size bucket counts at table-creation time based on each table's data volume and freshness target. And if you need more *commit* throughput than one job can deliver, that's the cue to run multiple tiering jobs (next section), not to crank up parallelism.
 
-![Commit timeline for three tables sharing one tiering job, showing how queue position inflates effective freshness](assets/tiering_service_dd_part2/fig5.png)
+![clicks waits behind orders and customers, so its lake is about 3.2 minutes behind](assets/tiering_service_dd_part2/fig9.png)
 
 ### Reads Pipeline: Commits Serialize
 The diagram above shows when each table commits.
 The reads underneath those commits don't line up the same way; when a table doesn't have enough splits to keep all 16 readers busy, the Flink enumerator pulls the next table from the queue and the spare readers immediately start chewing through its splits. 
 So reads overlap across tables. Commits don't.
 
-![Reads overlap across tables while commits stay strictly serialized](assets/tiering_service_dd_part2/fig6.png)
+![Readers work on several tables at once; the single commit operator commits one at a time](assets/tiering_service_dd_part2/fig10.png)
 
 The mechanism is simple. The enumerator maintains one shared `pendingSplits` list across all in-flight tables plus a set of `readersAwaitingSplit`. It asks the coordinator for the next table only when both `pendingSplits` is empty and at least one reader is idle. While clicks (16 splits) is running, that pair of conditions never holds simultaneously: all readers stay busy until the splits drain together at **T=30s**. But the moment orders (8 splits) is assigned, 8 readers are idle and `pendingSplits` is empty, so the enumerator immediately pulls customers from the queue, and those 8 idle readers start chewing through customers' snapshot splits while orders is still being read. The same pattern repeats when orders finishes: the freed readers pick up the remaining customers splits and then clicks round 2 (which has entered the queue by then), so customers and clicks round 2 overlap during phase 3.
 
@@ -283,7 +291,7 @@ All registered jobs are undifferentiated workers reaching into the same queue, a
 
 The epoch mechanism from [Part 1's heartbeat section](/blog/fluss-tiering-service-deep-dive-part1#the-heartbeat) keeps this safe regardless of how many jobs are running. Each table assignment carries a `tiering_epoch` stamped on it. If two jobs somehow ended up working on the same table (a rare edge case during coordinator failover, mainly), the coordinator only accepts the commit whose epoch matches its current record; the other is rejected with an epoch-fencing error. So multiple jobs running concurrently can never produce duplicate commits or corrupt lake state; the worst case is some wasted reader work that doesn't get committed.
 
-![Multiple tiering jobs pulling work from the coordinator's single shared FIFO queue](assets/tiering_service_dd_part2/fig7.png)
+![Every tiering job polls the same FIFO queue, and the coordinator can't tell them apart](assets/tiering_service_dd_part2/fig11.png)
 
 ## The Earlier Example, With Two Jobs
 Let's revisit the previous walkthrough with two tiering jobs instead of one. The setup is unchanged. Three tables: clicks (1-min target, 30s round), orders (2-min target, 90s round), and customers (5-min target, 100s first PK round). At **T=0** all three are sitting in the queue: `[clicks, orders, customers]`.
@@ -304,6 +312,8 @@ Let's revisit the previous walkthrough with two tiering jobs instead of one. The
 | clicks | 1 min | ~3.2 min | ~1.5 min |
 | orders | 2 min | ~2 min | ~2 min |
 | customers | 5 min | ~5 min | ~5 min |
+
+![With a second job, clicks no longer waits behind customers: about 1.5 minutes](assets/tiering_service_dd_part2/fig12.png)
 
 
 The improvement is real, but notice it's stochastic, not architectural. Job A got clicks first only because its heartbeat happened to arrive first at **T=0**. You cannot promise "clicks always lands on the responsive job."
