@@ -267,7 +267,7 @@ Flink SQL> SELECT * FROM user_rec_wide;
 
 Now let's switch to `batch` mode and query the current snapshot of the `user_rec_wide` table.
 
-But before that, let's start the [Tiering Service](/docs/maintenance/tiered-storage/lakehouse-storage/#start-the-datalake-tiering-service) that allows offloading the tables as `Lakehouse` tables.
+But before that, let's start the [Tiering Service](/docs/install-deploy/deploying-streaming-lakehouse/#starting-the-tiering-service) that allows offloading the tables as `Lakehouse` tables.
 
 **Step 7:** Open a new terminal 💻 in the `Coordinator Server` and run the following command to start the `Tiering Service`:
 ```shell
