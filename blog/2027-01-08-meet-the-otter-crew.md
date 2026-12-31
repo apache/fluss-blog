@@ -18,7 +18,7 @@ Ripple is already in the water. Pebble is making sure everyone has a board. Padd
 
 ![Ripple, Pebble and Paddle stand together with their blue, teal and purple surfboards.](assets/otter_crew/meet-the-otter-crew.webp)
 
-Otters are curious, playful and at home in a fast current. The surfboards were our idea.
+Otters are curious, playful and at home in a fast current. 🌊
 
 <!-- truncate -->
 
