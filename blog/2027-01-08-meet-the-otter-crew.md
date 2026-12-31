@@ -5,18 +5,18 @@ date: 2027-01-08
 authors: [giannis]
 tags: [announcement]
 image: ./assets/otter_crew/meet-the-otter-crew.webp
-description: "Meet Ripple, Pebble and Delta, the Apache Fluss mascots, and follow them through a surf shop to see how Fluss works with streaming data."
+description: "Meet Ripple, Pebble and Paddle, the Apache Fluss mascots, and follow them through a surf shop to see how Fluss works with streaming data."
 ---
 
 **Three Otters. One Data Current.**
 
 **Fluss** means “river” in German. That gave us a good place to start looking for a mascot. We ended up with three.
 
-Meet **Ripple, Pebble and Delta**, the Otter Crew.
+Meet **Ripple, Pebble and Paddle**, the Otter Crew.
 
-Ripple is already in the water. Pebble is making sure everyone has a board. Delta has packed binoculars for a trip just around the bend.
+Ripple is already in the water. Pebble is making sure everyone has a board. Paddle has packed binoculars for a trip just around the bend.
 
-![Ripple, Pebble and Delta stand together with their blue, teal and purple surfboards.](assets/otter_crew/meet-the-otter-crew.webp)
+![Ripple, Pebble and Paddle stand together with their blue, teal and purple surfboards.](assets/otter_crew/meet-the-otter-crew.webp)
 
 Otters are curious, playful and at home in a fast current. The surfboards were our idea.
 
@@ -24,17 +24,17 @@ Otters are curious, playful and at home in a fast current. The surfboards were o
 
 ## Where Do Their Names Come From?
 
-Drop a pebble into a river and watch the ripples spread across the surface. The stone settles on the riverbed while the water flows on. Farther downstream, the river may split into smaller channels and form a delta where it meets a lake or the sea.
+Drop a pebble into a river and watch the ripples spread. Dip a paddle into the water and you can follow them around the next bend.
 
-We borrowed all three names from the river. Each one also hints at a different way of working with data in Apache Fluss.
+That’s how the crew got their names. **Ripple** rides the current, **Pebble** keeps track of things on shore, and **Paddle** is always curious about where the river leads.
 
 Fluss stores streaming data in tables. You can **follow changes as they arrive**, **look up the latest value** for a particular item or **compare what’s happening now with what happened last season**.
 
-![Ripples travel across the surface, pebbles rest on the riverbed and a delta branches into a lake.](assets/otter_crew/name-origins.webp)
+![Ripple takes a name from small waves, Pebble from stones on the riverbed, and Paddle from the tool used to steer a canoe.](assets/otter_crew/name-origins.webp)
 
-## Who’s Who On The river?
+## Who’s Who On The River?
 
-![Ripple is the Stream Rider, Pebble the State Keeper and Delta the Lakehouse Navigator.](assets/otter_crew/at-a-glance.webp)
+![Ripple is the Stream Rider, Pebble the State Keeper and Paddle the Lakehouse Navigator.](assets/otter_crew/at-a-glance.webp)
 
 ### Ripple: The Stream Rider
 
@@ -48,11 +48,11 @@ Pebble knows where to find the spare board, even when Ripple forgets to put it b
 
 A Fluss **primary key table** keeps the latest row for each key. An application can look up a board by its ID to see where it is. To follow the changes as boards move between locations, it can read the [changelog](https://fluss.apache.org/docs/table-design/virtual-tables/).
 
-### Delta: The Lakehouse Navigator
+### Paddle: The Lakehouse Navigator
 
-The winding river on Delta’s board leads from the mountains to a lake. Those binoculars come in handy after all.
+Trace the river on Paddle’s purple board and you’ll find a lake beyond the mountains. That’s where the crew’s navigator is headed, binoculars in hand.
 
-Delta connects **recent events with older records**. Fluss can store data in a [lakehouse](https://fluss.apache.org/docs/maintenance/tiered-storage/lakehouse-storage/), where teams keep it for longer-term analysis. A compatible compute engine can read that history alongside the latest events in Fluss.
+Paddle connects **recent events with older records**. Fluss can store data in a [lakehouse](https://fluss.apache.org/docs/maintenance/tiered-storage/lakehouse-storage/), where teams keep it for longer-term analysis. A compatible compute engine can read that history alongside the latest events in Fluss.
 
 ## A Morning At The Surf Shop
 
@@ -86,15 +86,15 @@ Staff rarely know the board ID when a customer asks for a beginner board. A [sec
 
 ### Real-time Lakehouse
 
-North Beach keeps running out of beginner boards. Delta wants to know whether the shop needs more boards or whether it could move some from South Beach.
+North Beach keeps running out of beginner boards. Paddle wants to know whether the shop needs more boards or whether it could move some from South Beach.
 
-Delta starts with Ripple’s checkout history. With [Lakestream](https://fluss.apache.org/docs/maintenance/tiered-storage/lakehouse-storage/) enabled, Fluss periodically writes events to lakehouse tables in formats such as Apache Iceberg, Apache Paimon, Apache Hudi or Lance. Delta Lake support is on the Fluss [roadmap](https://fluss.apache.org/roadmap/).
+Paddle starts with Ripple’s checkout history. With [Lakestream](https://fluss.apache.org/docs/maintenance/tiered-storage/lakehouse-storage/) enabled, Fluss periodically writes events to lakehouse tables in formats such as Apache Iceberg, Apache Paimon, Apache Hudi or Lance. Delta Lake support is on the Fluss [roadmap](https://fluss.apache.org/roadmap/).
 
-**A query against the lakehouse alone misses checkouts since the last transfer.** An engine that supports [union reads](https://fluss.apache.org/docs/concepts/streamhouse-and-lakestream/) can read the stored history and the newer events in Fluss as **one logical table**. Delta compares beginner board checkouts by beach over the same weeks each summer.
+**A query against the lakehouse alone misses checkouts since the last transfer.** An engine that supports [union reads](https://fluss.apache.org/docs/concepts/streamhouse-and-lakestream/) can read the stored history and the newer events in Fluss as **one logical table**. Paddle compares beginner board checkouts by beach over the same weeks each summer.
 
-There’s a catch. Once the rack is empty, the shop can’t rent out another board. To see how much demand went unmet, Delta also needs **a record of customers who asked for a board and left without one**.
+There’s a catch. Once the rack is empty, the shop can’t rent out another board. To see how much demand went unmet, Paddle also needs **a record of customers who asked for a board and left without one**.
 
-![Delta follows a stream into Fluss. Lakestream connects recent data with lakehouse storage such as Apache Iceberg and Apache Paimon.](assets/otter_crew/real-time-lakehouse.webp)
+![Paddle follows a stream into Fluss. Lakestream connects recent data with lakehouse storage such as Apache Iceberg and Apache Paimon.](assets/otter_crew/real-time-lakehouse.webp)
 
 ### Real-time AI and Context
 
@@ -116,7 +116,7 @@ If you’re putting together a demo, writing a tutorial or preparing a talk abou
 
 Share your sketches, slides or examples with the [Fluss community](https://fluss.apache.org/community/welcome/), or [join us on GitHub](https://github.com/apache/fluss).
 
-![Ripple, Pebble and Delta ride their surfboards together through a mountain river.](assets/otter_crew/in-action.webp)
+![Ripple, Pebble and Paddle ride their surfboards together through a mountain river.](assets/otter_crew/in-action.webp)
 
 **Which member of the Otter Crew is your favorite?**
 
