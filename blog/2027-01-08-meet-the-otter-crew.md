@@ -56,43 +56,53 @@ Paddle connects **recent events with older records**. Fluss can store data in a 
 
 ## A Morning At The Surf Shop
 
-The crew gets its boards from a surf shop with several stores along the coast. The shop sells boards online, rents them out on the beach and accepts returns at any location.
+The Otter Crew gets its boards from a surf shop with several stores along the coast. Customers can purchase equipment online, rent boards at the beach and return them at any location.
 
-A board can leave one shop in the morning and come back to another in the afternoon. The rental desk, online store and stockroom all need to know about it, even though each uses different software.
+Behind the scenes, different applications manage customers, orders, payments, rentals and inventory. Much of the same information is needed across the business, although each application uses it differently.
 
-Fluss stores the data in **shared tables**. A compute engine reads those tables, joins related records or calculates totals, and writes the results back. The diagrams show one of several engines that can work with Fluss.
+A store manager wants to follow rental activity throughout the day. The online shop needs current equipment availability. An analyst wants to compare demand across previous summers, while an AI assistant needs to know which boards a customer has rented before.
+
+With Apache Fluss, these applications can share continuously updated tables, while independent compute engines process and query the data according to their requirements.
 
 ### Real-time Analytics
 
-The manager wants to know where the morning rush is building. Counting boards out on the water can be misleading. A beach full of all-day rentals might have a very quiet desk.
+On a busy summer weekend, the shop wants to follow sales, rental activity and equipment availability across all its locations.
 
-Ripple counts **new checkouts**. Each time a customer picks up a board, the shop appends an event to a Fluss columnar log table with the rental ID, board type, store and checkout time. **A return is a separate event.** It doesn’t erase the morning’s checkout.
+A sudden increase in cancellations, a drop in completed payments or an unexpected surge in rental activity can easily go unnoticed in an end-of-day report.
 
-A streaming engine counts distinct rentals started at each store in the past 30 minutes, using checkout time. As older checkouts leave the window, **the count falls even if nobody returns a board**. The engine writes the latest count to a **primary key table** in Fluss, one row per store, for the dashboard.
+The shop records these events in Fluss columnar log tables. Streaming engines continuously process incoming events to calculate metrics such as rental volumes, revenue and cancellation rates over recent time windows.
+
+The results are maintained in Fluss primary key tables and shared across dashboards, applications and alerting services. Store managers can follow activity throughout the day, while automated alerts notify them of unusual changes.
 
 ![Events flow into Fluss log tables. Apache Flink processes the stream and writes results to Fluss for analytics engines and dashboards.](assets/otter_crew/real-time-analytics.webp)
 
 ### Streaming Warehouse
 
-A customer picks up a board at South Beach and drops it off at North Beach. The return tells Pebble where the board is. It still needs an inspection before anyone can rent it again.
+A customer rents a board at South Beach and returns it at North Beach. The board is now at a different location, but it will only become available for the next customer once it passes inspection.
 
-The shop keeps two Fluss **primary key tables**, both keyed by board ID. The equipment register holds the model, size and board type. The rental system updates the second table with each board’s location and status, from “on rent” to “awaiting inspection” to “available.”
+The information needed to determine its availability is spread across several systems managing equipment, rentals, store locations and inspections.
 
-A streaming engine joins the two tables by board ID and writes one inventory row per board back to Fluss. With [delta joins](https://fluss.apache.org/docs/engine-flink/delta-joins/), the engine can **look up the matching row in the other table when either side changes**. A return updates the location. Passing inspection makes the board available at North Beach.
+In a traditional data warehouse, these relationships are often reconstructed through scheduled transformation jobs. By the time the inventory table is refreshed, the board may already have been rented again.
 
-Staff rarely know the board ID when a customer asks for a beginner board. A [secondary index](https://fluss.apache.org/docs/next/table-design/secondary-indexes/) on location, board type and status lets them **look up all available beginner boards at North Beach**. If the index updates asynchronously, a newly available board can take a little longer to appear.
+With Apache Fluss, these datasets can be maintained as shared primary key tables. Streaming engines consume their changes and incrementally maintain related tables, including current inventory, customer profiles and equipment utilization.
+
+Using [delta joins](https://fluss.apache.org/docs/engine-flink/delta-joins/), supported engines can retrieve matching records directly from Fluss as changes arrive on either side of a join. [Secondary indexes](https://fluss.apache.org/docs/next/table-design/secondary-indexes/) also allow applications to find records using attributes other than their primary keys, such as all available beginner boards at North Beach.
+
+The same inventory table can serve the rental desk, the online store and other applications that need up-to-date equipment availability.
 
 ![Shared Fluss tables support Flink SQL joins, deduplication and windowed aggregations. Result tables feed live profiles, business metrics and the lakehouse.](assets/otter_crew/streaming-warehouse.webp)
 
 ### Real-time Lakehouse
 
-North Beach keeps running out of beginner boards. Paddle wants to know whether the shop needs more boards or whether it could move some from South Beach.
+A local surfing competition brings hundreds of visitors to North Beach. By mid-morning, rental activity is already considerably higher than usual.
 
-Paddle starts with Ripple’s checkout history. With [Lakestream](https://fluss.apache.org/docs/maintenance/tiered-storage/lakehouse-storage/) enabled, Fluss periodically writes events to lakehouse tables in formats such as Apache Iceberg, Apache Paimon, Apache Hudi or Lance. Delta Lake support is on the Fluss [roadmap](https://fluss.apache.org/roadmap/).
+Paddle wants to understand how today’s demand compares with previous competitions and similar weekends throughout the summer. Should the shop move additional equipment from nearby locations before the afternoon rush?
 
-**A query against the lakehouse alone misses checkouts since the last transfer.** An engine that supports [union reads](https://fluss.apache.org/docs/concepts/streamhouse-and-lakestream/) can read the stored history and the newer events in Fluss as **one logical table**. Paddle compares beginner board checkouts by beach over the same weeks each summer.
+The historical rental data is already available in the lakehouse. The latest checkouts, returns and reservations are still arriving in Fluss.
 
-There’s a catch. Once the rack is empty, the shop can’t rent out another board. To see how much demand went unmet, Paddle also needs **a record of customers who asked for a board and left without one**.
+Through [Lakestream](https://fluss.apache.org/docs/concepts/streamhouse-and-lakestream/), Fluss brings streaming and historical data together under a single logical table. Data is periodically [tiered into the lakehouse](https://fluss.apache.org/docs/maintenance/tiered-storage/lakehouse-storage/), while compatible query engines can combine historical records with the latest changes in Fluss through union reads.
+
+The shop can compare today’s rental activity with previous events as the competition unfolds, without waiting for the next lakehouse update.
 
 ![Paddle follows a stream into Fluss. Lakestream connects recent data with lakehouse storage such as Apache Iceberg and Apache Paimon.](assets/otter_crew/real-time-lakehouse.webp)
 
@@ -100,13 +110,15 @@ There’s a catch. Once the rack is empty, the shop can’t rent out another boa
 
 “I liked the board I rented last time. Is there one like it near me?”
 
-The model and size from the last rental might still be useful **months later**. The number of boards on the rack can change **while the customer is typing**.
+The model and size from the customer’s last rental might still be useful months later. The number of boards on the rack can change while the customer is typing.
 
-The application looks up the customer’s last rental by customer ID in a Fluss profile table. It then checks a second table, keyed by store, model and size. A streaming engine keeps the available count for each combination up to date from Pebble’s inventory records.
+To answer the question, an AI assistant needs access to both the customer’s rental history and current inventory across nearby stores.
 
-**A fast lookup can still return old information.** If the last board just went out with Ripple, that checkout may still be on its way to Fluss. The shop tracks **how far the inventory feed is behind the rental system**. Checking when a board’s record last changed wouldn’t tell us much. The board may simply have sat on the rack all day.
+Much of this information is already available in the shared tables maintained in Fluss. The application can retrieve the customer’s previous rental preferences through a primary key lookup and check which nearby locations have matching equipment available.
 
-If the delay exceeds the shop’s freshness limit or the application can’t verify it, the application checks directly with the rental system. Even when the feed is current, the assistant can only suggest a pickup location. **The rental system must confirm the reservation.**
+As customers rent and return boards, the underlying inventory is continuously updated. The same data serving the rental desk and online store can also provide real-time context for AI applications and agents.
+
+The assistant can recommend a nearby location, while the rental system remains responsible for confirming availability and completing the reservation.
 
 ![Applications retrieve current profiles and entity state from Fluss to personalize responses and recommendations.](assets/otter_crew/real-time-ai-and-context.webp)
 
